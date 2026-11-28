@@ -26,9 +26,19 @@ const quotaReserveMetadataKey = "quota_reserve_percent"
 var quotaReserveWindows = []struct {
 	utilizationKey string
 	reserveKey     string
+	resetKey       string
+	allowPinned    bool
 }{
-	{"anthropic-ratelimit-unified-5h-utilization", "quota_reserve_5h_percent"},
-	{"anthropic-ratelimit-unified-7d-utilization", "quota_reserve_7d_percent"},
+	{
+		utilizationKey: "anthropic-ratelimit-unified-5h-utilization",
+		reserveKey:     "quota_reserve_5h_percent",
+		resetKey:       "anthropic-ratelimit-unified-5h-reset",
+	},
+	{
+		utilizationKey: "anthropic-ratelimit-unified-7d-utilization",
+		reserveKey:     "quota_reserve_7d_percent",
+		allowPinned:    true,
+	},
 }
 
 // ResetFirstSelector spends the available credential whose quota window resets
@@ -97,20 +107,21 @@ func withQuotaReserveRoute(ctx context.Context, routeModel string) context.Conte
 	return context.WithValue(ctx, quotaReserveRouteKey{}, routeModel)
 }
 
-// quotaReserveReached reports whether the credential's last observed
-// utilization in any window leaves no more than its configured reserve.
-// The reserve guards pooled routing only: naming the credential's prefix
-// spends it regardless.
-func quotaReserveReached(ctx context.Context, auth *Auth) bool {
-	if auth == nil {
+// quotaReserveReached uses the last provider observation for each protected window.
+// Explicit account selection can bypass the weekly reserve.
+func quotaReserveReached(ctx context.Context, auth *Auth, now time.Time) bool {
+	if auth == nil || len(auth.Quota.Signals) == 0 {
 		return false
 	}
+	pinned := false
 	if prefix := strings.TrimSpace(auth.Prefix); prefix != "" && ctx != nil {
-		if route, _ := ctx.Value(quotaReserveRouteKey{}).(string); strings.HasPrefix(strings.TrimSpace(route), prefix+"/") {
-			return false
-		}
+		route, _ := ctx.Value(quotaReserveRouteKey{}).(string)
+		pinned = strings.HasPrefix(strings.TrimSpace(route), prefix+"/")
 	}
 	for _, window := range quotaReserveWindows {
+		if pinned && window.allowPinned {
+			continue
+		}
 		reserve, ok := quotaReservePercent(auth, window.reserveKey)
 		if !ok {
 			reserve, ok = quotaReservePercent(auth, quotaReserveMetadataKey)
@@ -118,15 +129,22 @@ func quotaReserveReached(ctx context.Context, auth *Auth) bool {
 		if !ok {
 			continue
 		}
-		limit := 1 - reserve/100
+		var utilization string
+		var reset int64
 		for name, value := range auth.Quota.Signals {
-			if !strings.EqualFold(name, window.utilizationKey) {
-				continue
+			switch {
+			case strings.EqualFold(name, window.utilizationKey):
+				utilization = value
+			case window.resetKey != "" && strings.EqualFold(name, window.resetKey):
+				reset, _ = strconv.ParseInt(strings.TrimSpace(value), 10, 64)
 			}
-			used, errParse := strconv.ParseFloat(strings.TrimSpace(value), 64)
-			if errParse == nil && used >= limit {
-				return true
-			}
+		}
+		if reset > 0 && reset <= now.Unix() {
+			continue
+		}
+		used, errParse := strconv.ParseFloat(strings.TrimSpace(utilization), 64)
+		if errParse == nil && used >= (100-reserve)/100 {
+			return true
 		}
 	}
 	return false

@@ -128,43 +128,71 @@ func TestResetFirstSelectorPick(t *testing.T) {
 	}
 }
 
-func TestQuotaReserveSparesPrefixPinnedRequests(t *testing.T) {
-	for name, selector := range map[string]Selector{
-		"reset-first":               &ResetFirstSelector{},
-		"session affinity fallback": NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &ResetFirstSelector{}}),
+func TestQuotaReserveForPooledAndPinnedRequests(t *testing.T) {
+	const reservedID = "reserve-melisa"
+	const openID = "reserve-anil"
+	for name, newSelector := range map[string]func() Selector{
+		"reset-first": func() Selector { return &ResetFirstSelector{} },
+		"session affinity fallback": func() Selector {
+			return NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &ResetFirstSelector{}})
+		},
 	} {
-		t.Run(name, func(t *testing.T) { assertQuotaReserveSparesPrefixPinnedRequests(t, selector) })
-	}
-}
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name                 string
+				fiveHourUsage        string
+				weeklyUsage          string
+				fiveHourReset        time.Duration
+				wantPool, wantPinned string
+			}{
+				{"below short-window limit", "0.29", "0.20", time.Hour, reservedID, reservedID},
+				{"at short-window limit", "0.30", "0.20", time.Hour, openID, ""},
+				{"above short-window limit", "0.31", "0.20", time.Hour, openID, ""},
+				{"after short-window reset", "0.95", "0.20", -time.Hour, reservedID, reservedID},
+				{"weekly reserve still allows the pinned route", "0.20", "0.70", time.Hour, openID, reservedID},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					now := time.Now()
+					reserved := reservedAuth(reservedID, now.Add(time.Hour), tc.fiveHourUsage)
+					reserved.Provider, reserved.Prefix = "claude", "melisa"
+					reserved.Metadata["quota_reserve_5h_percent"] = 70
+					reserved.Quota.Signals["Anthropic-Ratelimit-Unified-5h-Reset"] = strconv.FormatInt(now.Add(tc.fiveHourReset).Unix(), 10)
+					reserved.Quota.Signals["Anthropic-Ratelimit-Unified-7d-Utilization"] = tc.weeklyUsage
+					open := resetFirstAuth(openID, now.Add(48*time.Hour))
+					open.Provider, open.Prefix = "claude", "anil"
 
-func assertQuotaReserveSparesPrefixPinnedRequests(t *testing.T, selector Selector) {
-	manager := NewManager(nil, selector, nil)
-	manager.executors["claude"] = authEchoExecutor{schedulerTestExecutor{provider: "claude"}}
-	now := time.Now()
-	reserved := reservedAuth("reserve-melisa", now.Add(time.Hour), "0.95")
-	reserved.Provider, reserved.Prefix = "claude", "melisa"
-	open := resetFirstAuth("reserve-anil", now.Add(48*time.Hour))
-	open.Provider, open.Prefix = "claude", "anil"
-	for _, auth := range []*Auth{reserved, open} {
-		if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
-			t.Fatalf("Register(%s) error = %v", auth.ID, errRegister)
-		}
-		reg := registry.GetGlobalRegistry()
-		reg.RegisterClient(auth.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}, {ID: auth.Prefix + "/claude-opus-5-5"}})
-		t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
-	}
-
-	for _, tc := range []struct{ model, want string }{
-		{"claude-opus-5-5", "reserve-anil"},
-		{"melisa/claude-opus-5-5", "reserve-melisa"},
-	} {
-		resp, errExec := manager.Execute(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: tc.model}, cliproxyexecutor.Options{})
-		if errExec != nil {
-			t.Fatalf("Execute(%s) error = %v", tc.model, errExec)
-		}
-		if got := string(resp.Payload); got != tc.want {
-			t.Fatalf("Execute(%s) ran on %s, want %s", tc.model, got, tc.want)
-		}
+					manager := NewManager(nil, newSelector(), nil)
+					manager.executors["claude"] = authEchoExecutor{schedulerTestExecutor{provider: "claude"}}
+					for _, auth := range []*Auth{reserved, open} {
+						if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+							t.Fatalf("Register(%s) error = %v", auth.ID, errRegister)
+						}
+						reg := registry.GetGlobalRegistry()
+						reg.RegisterClient(auth.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}, {ID: auth.Prefix + "/claude-opus-5-5"}})
+						t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+					}
+					for _, route := range []struct{ model, want string }{
+						{"claude-opus-5-5", tc.wantPool},
+						{"melisa/claude-opus-5-5", tc.wantPinned},
+					} {
+						resp, errExec := manager.Execute(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: route.model}, cliproxyexecutor.Options{})
+						if route.want == "" {
+							if errExec == nil {
+								t.Errorf("Execute(%s) ran on %s, want blocked", route.model, resp.Payload)
+							}
+							continue
+						}
+						if errExec != nil {
+							t.Errorf("Execute(%s) error = %v", route.model, errExec)
+							continue
+						}
+						if got := string(resp.Payload); got != route.want {
+							t.Errorf("Execute(%s) ran on %s, want %s", route.model, got, route.want)
+						}
+					}
+				})
+			}
+		})
 	}
 }
 
