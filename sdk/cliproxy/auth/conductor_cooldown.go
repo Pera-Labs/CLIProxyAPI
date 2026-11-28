@@ -2086,7 +2086,10 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 		auth.UpdatedAt = now
 
 		if !result.SkipQuotaObservation {
-			auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
+			observed := auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
+			if observed && strings.EqualFold(result.Provider, "claude") {
+				rememberFiveHourQuotaReserve(auth, now)
+			}
 			if modelState != nil {
 				modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
 			}

@@ -22,13 +22,25 @@ var resetFirstSignalKeys = []string{
 // quota the hub must leave unused, for a subscription shared with a person
 // who uses it directly.
 const quotaReserveMetadataKey = "quota_reserve_percent"
+const fiveHourReserveKey = "quota_reserve_5h_percent"
+const fiveHourReserveObservationKey = "quota_reserve_5h_observation"
 
 var quotaReserveWindows = []struct {
 	utilizationKey string
 	reserveKey     string
+	resetKey       string
+	allowPinned    bool
 }{
-	{"anthropic-ratelimit-unified-5h-utilization", "quota_reserve_5h_percent"},
-	{"anthropic-ratelimit-unified-7d-utilization", "quota_reserve_7d_percent"},
+	{
+		utilizationKey: "anthropic-ratelimit-unified-5h-utilization",
+		reserveKey:     fiveHourReserveKey,
+		resetKey:       "anthropic-ratelimit-unified-5h-reset",
+	},
+	{
+		utilizationKey: "anthropic-ratelimit-unified-7d-utilization",
+		reserveKey:     "quota_reserve_7d_percent",
+		allowPinned:    true,
+	},
 }
 
 // ResetFirstSelector spends the available credential whose quota window resets
@@ -97,20 +109,21 @@ func withQuotaReserveRoute(ctx context.Context, routeModel string) context.Conte
 	return context.WithValue(ctx, quotaReserveRouteKey{}, routeModel)
 }
 
-// quotaReserveReached reports whether the credential's last observed
-// utilization in any window leaves no more than its configured reserve.
-// The reserve guards pooled routing only: naming the credential's prefix
-// spends it regardless.
-func quotaReserveReached(ctx context.Context, auth *Auth) bool {
+// quotaReserveReached uses the last provider observation for each protected window.
+// Explicit account selection can bypass the weekly reserve.
+func quotaReserveReached(ctx context.Context, auth *Auth, now time.Time) bool {
 	if auth == nil {
 		return false
 	}
+	pinned := false
 	if prefix := strings.TrimSpace(auth.Prefix); prefix != "" && ctx != nil {
-		if route, _ := ctx.Value(quotaReserveRouteKey{}).(string); strings.HasPrefix(strings.TrimSpace(route), prefix+"/") {
-			return false
-		}
+		route, _ := ctx.Value(quotaReserveRouteKey{}).(string)
+		pinned = strings.HasPrefix(strings.TrimSpace(route), prefix+"/")
 	}
 	for _, window := range quotaReserveWindows {
+		if pinned && window.allowPinned {
+			continue
+		}
 		reserve, ok := quotaReservePercent(auth, window.reserveKey)
 		if !ok {
 			reserve, ok = quotaReservePercent(auth, quotaReserveMetadataKey)
@@ -118,18 +131,68 @@ func quotaReserveReached(ctx context.Context, auth *Auth) bool {
 		if !ok {
 			continue
 		}
-		limit := 1 - reserve/100
-		for name, value := range auth.Quota.Signals {
-			if !strings.EqualFold(name, window.utilizationKey) {
-				continue
+		limit := (100 - reserve) / 100
+		if window.reserveKey == fiveHourReserveKey {
+			saved, _ := auth.Metadata[fiveHourReserveObservationKey].(map[string]any)
+			usage, _ := saved["utilization"].(string)
+			expiry, _ := saved["reset"].(string)
+			if used, errParse := strconv.ParseFloat(usage, 64); errParse == nil && used >= limit {
+				if reset, errParse := strconv.ParseInt(expiry, 10, 64); errParse == nil && reset > now.Unix() {
+					return true
+				}
 			}
-			used, errParse := strconv.ParseFloat(strings.TrimSpace(value), 64)
-			if errParse == nil && used >= limit {
-				return true
-			}
+		}
+		used, reset := observedQuotaWindow(auth.Quota, window.utilizationKey, window.resetKey)
+		if used >= limit && (reset == 0 || reset > now.Unix()) {
+			return true
 		}
 	}
 	return false
+}
+
+func observedQuotaWindow(quota QuotaState, utilizationKey, resetKey string) (float64, int64) {
+	var used float64
+	var reset int64
+	for name, value := range quota.Signals {
+		switch {
+		case strings.EqualFold(name, utilizationKey):
+			if utilization, errParse := strconv.ParseFloat(strings.TrimSpace(value), 64); errParse == nil {
+				used = utilization
+			}
+		case resetKey != "" && strings.EqualFold(name, resetKey):
+			if seconds, errParse := strconv.ParseInt(strings.TrimSpace(value), 10, 64); errParse == nil && seconds > 0 {
+				reset = seconds
+			}
+		}
+	}
+	if resetKey != "" && reset == 0 && !quota.ObservedAt.IsZero() {
+		reset = quota.ObservedAt.Add(5 * time.Hour).Unix()
+	}
+	return used, reset
+}
+
+// Persist the short-window watermark if the hub restarts or a later response omits it.
+func rememberFiveHourQuotaReserve(auth *Auth, now time.Time) {
+	reserve, ok := quotaReservePercent(auth, fiveHourReserveKey)
+	if !ok {
+		return
+	}
+	used, reset := observedQuotaWindow(auth.Quota, "anthropic-ratelimit-unified-5h-utilization", "anthropic-ratelimit-unified-5h-reset")
+	if !(used >= (100-reserve)/100) || reset <= now.Unix() {
+		return
+	}
+	saved, _ := auth.Metadata[fiveHourReserveObservationKey].(map[string]any)
+	expiry := strconv.FormatInt(reset, 10)
+	if saved["reset"] == expiry {
+		savedUsage, _ := saved["utilization"].(string)
+		if previous, errParse := strconv.ParseFloat(savedUsage, 64); errParse == nil && previous >= used {
+			return
+		}
+	}
+	auth.Metadata[fiveHourReserveObservationKey] = map[string]any{
+		"utilization": strconv.FormatFloat(used, 'f', -1, 64),
+		"reset":       expiry,
+	}
 }
 
 func quotaReservePercent(auth *Auth, key string) (float64, bool) {
