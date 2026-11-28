@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -234,6 +235,47 @@ func TestMarkResultCountTokensDoesNotReplaceObservation(t *testing.T) {
 	}
 	if updated.Quota.Signals["Anthropic-Ratelimit-Unified-Status"] != "allowed" || !updated.Quota.ObservedAt.Equal(time.Unix(10, 0)) {
 		t.Fatalf("count_tokens replaced the last generation snapshot: %#v", updated.Quota)
+	}
+}
+
+func TestFiveHourReservePersistsAfterObservationIsLost(t *testing.T) {
+	manager := NewManager(nil, &ResetFirstSelector{}, nil)
+	now := time.Now().Truncate(time.Second)
+	reset := now.Add(time.Hour)
+	auth := &Auth{
+		ID: "persisted-reserve", Provider: "claude", Prefix: "melisa",
+		Metadata: map[string]any{"quota_reserve_5h_percent": 70},
+	}
+	if _, err := manager.Register(context.Background(), auth); err != nil {
+		t.Fatal(err)
+	}
+	ctx := internallogging.WithResponseHeadersHolder(context.Background())
+	result := Result{AuthID: auth.ID, Provider: auth.Provider, Model: "claude-opus-5-5", Success: true}
+	internallogging.SetResponseHeaders(ctx, http.Header{
+		"Anthropic-Ratelimit-Unified-5h-Utilization": {"0.30"},
+		"Anthropic-Ratelimit-Unified-5h-Reset":       {strconv.FormatInt(reset.Unix(), 10)},
+	})
+	manager.MarkResult(ctx, result)
+	internallogging.SetResponseHeaders(ctx, http.Header{
+		"Anthropic-Ratelimit-Unified-Status": {"allowed"},
+	})
+	manager.MarkResult(ctx, result)
+
+	observed, _ := manager.GetByID(auth.ID)
+	raw, err := json.Marshal(observed.Metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := &Auth{ID: auth.ID, Provider: auth.Provider, Prefix: auth.Prefix}
+	if err := json.Unmarshal(raw, &restarted.Metadata); err != nil {
+		t.Fatal(err)
+	}
+	pinned := withQuotaReserveRoute(context.Background(), "melisa/claude-opus-5-5")
+	if !quotaReserveReached(pinned, observed, now) || !quotaReserveReached(pinned, restarted, now) {
+		t.Fatal("short-window reserve should survive partial observations and reloading credential metadata")
+	}
+	if quotaReserveReached(pinned, restarted, reset) {
+		t.Fatal("persisted reserve should expire at the provider reset")
 	}
 }
 

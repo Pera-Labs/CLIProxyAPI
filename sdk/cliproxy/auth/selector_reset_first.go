@@ -22,6 +22,8 @@ var resetFirstSignalKeys = []string{
 // quota the hub must leave unused, for a subscription shared with a person
 // who uses it directly.
 const quotaReserveMetadataKey = "quota_reserve_percent"
+const fiveHourReserveKey = "quota_reserve_5h_percent"
+const fiveHourReserveObservationKey = "quota_reserve_5h_observation"
 
 var quotaReserveWindows = []struct {
 	utilizationKey string
@@ -31,7 +33,7 @@ var quotaReserveWindows = []struct {
 }{
 	{
 		utilizationKey: "anthropic-ratelimit-unified-5h-utilization",
-		reserveKey:     "quota_reserve_5h_percent",
+		reserveKey:     fiveHourReserveKey,
 		resetKey:       "anthropic-ratelimit-unified-5h-reset",
 	},
 	{
@@ -110,7 +112,7 @@ func withQuotaReserveRoute(ctx context.Context, routeModel string) context.Conte
 // quotaReserveReached uses the last provider observation for each protected window.
 // Explicit account selection can bypass the weekly reserve.
 func quotaReserveReached(ctx context.Context, auth *Auth, now time.Time) bool {
-	if auth == nil || len(auth.Quota.Signals) == 0 {
+	if auth == nil {
 		return false
 	}
 	pinned := false
@@ -129,30 +131,68 @@ func quotaReserveReached(ctx context.Context, auth *Auth, now time.Time) bool {
 		if !ok {
 			continue
 		}
-		var utilization string
-		var reset int64
-		for name, value := range auth.Quota.Signals {
-			switch {
-			case strings.EqualFold(name, window.utilizationKey):
-				utilization = value
-			case window.resetKey != "" && strings.EqualFold(name, window.resetKey):
-				if seconds, errParse := strconv.ParseInt(strings.TrimSpace(value), 10, 64); errParse == nil {
-					reset = seconds
+		limit := (100 - reserve) / 100
+		if window.reserveKey == fiveHourReserveKey {
+			saved, _ := auth.Metadata[fiveHourReserveObservationKey].(map[string]any)
+			usage, _ := saved["utilization"].(string)
+			expiry, _ := saved["reset"].(string)
+			if used, errParse := strconv.ParseFloat(usage, 64); errParse == nil && used >= limit {
+				if reset, errParse := strconv.ParseInt(expiry, 10, 64); errParse == nil && reset > now.Unix() {
+					return true
 				}
 			}
 		}
-		if window.resetKey != "" && reset <= 0 && !auth.Quota.ObservedAt.IsZero() {
-			reset = auth.Quota.ObservedAt.Add(5 * time.Hour).Unix()
-		}
-		if reset > 0 && reset <= now.Unix() {
-			continue
-		}
-		used, errParse := strconv.ParseFloat(strings.TrimSpace(utilization), 64)
-		if errParse == nil && used >= (100-reserve)/100 {
+		used, reset := observedQuotaWindow(auth.Quota, window.utilizationKey, window.resetKey)
+		if used >= limit && (reset == 0 || reset > now.Unix()) {
 			return true
 		}
 	}
 	return false
+}
+
+func observedQuotaWindow(quota QuotaState, utilizationKey, resetKey string) (float64, int64) {
+	var used float64
+	var reset int64
+	for name, value := range quota.Signals {
+		switch {
+		case strings.EqualFold(name, utilizationKey):
+			if utilization, errParse := strconv.ParseFloat(strings.TrimSpace(value), 64); errParse == nil {
+				used = utilization
+			}
+		case resetKey != "" && strings.EqualFold(name, resetKey):
+			if seconds, errParse := strconv.ParseInt(strings.TrimSpace(value), 10, 64); errParse == nil && seconds > 0 {
+				reset = seconds
+			}
+		}
+	}
+	if resetKey != "" && reset == 0 && !quota.ObservedAt.IsZero() {
+		reset = quota.ObservedAt.Add(5 * time.Hour).Unix()
+	}
+	return used, reset
+}
+
+// Persist the short-window watermark if the hub restarts or a later response omits it.
+func rememberFiveHourQuotaReserve(auth *Auth, now time.Time) {
+	reserve, ok := quotaReservePercent(auth, fiveHourReserveKey)
+	if !ok {
+		return
+	}
+	used, reset := observedQuotaWindow(auth.Quota, "anthropic-ratelimit-unified-5h-utilization", "anthropic-ratelimit-unified-5h-reset")
+	if !(used >= (100-reserve)/100) || reset <= now.Unix() {
+		return
+	}
+	saved, _ := auth.Metadata[fiveHourReserveObservationKey].(map[string]any)
+	expiry := strconv.FormatInt(reset, 10)
+	if saved["reset"] == expiry {
+		savedUsage, _ := saved["utilization"].(string)
+		if previous, errParse := strconv.ParseFloat(savedUsage, 64); errParse == nil && previous >= used {
+			return
+		}
+	}
+	auth.Metadata[fiveHourReserveObservationKey] = map[string]any{
+		"utilization": strconv.FormatFloat(used, 'f', -1, 64),
+		"reset":       expiry,
+	}
 }
 
 func quotaReservePercent(auth *Auth, key string) (float64, bool) {
