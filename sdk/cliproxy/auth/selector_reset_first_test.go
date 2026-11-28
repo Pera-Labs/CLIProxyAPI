@@ -143,20 +143,26 @@ func TestQuotaReserveForPooledAndPinnedRequests(t *testing.T) {
 				fiveHourUsage        string
 				weeklyUsage          string
 				fiveHourReset        time.Duration
+				observationAge       time.Duration
 				wantPool, wantPinned string
 			}{
-				{"below short-window limit", "0.29", "0.20", time.Hour, reservedID, reservedID},
-				{"at short-window limit", "0.30", "0.20", time.Hour, openID, ""},
-				{"above short-window limit", "0.31", "0.20", time.Hour, openID, ""},
-				{"after short-window reset", "0.95", "0.20", -time.Hour, reservedID, reservedID},
-				{"weekly reserve still allows the pinned route", "0.20", "0.70", time.Hour, openID, reservedID},
+				{"below short-window limit", "0.29", "0.20", time.Hour, 0, reservedID, reservedID},
+				{"at short-window limit", "0.30", "0.20", time.Hour, 0, openID, ""},
+				{"above short-window limit", "0.31", "0.20", time.Hour, 0, openID, ""},
+				{"after short-window reset", "0.95", "0.20", -time.Hour, 0, reservedID, reservedID},
+				{"fresh observation without reset", "0.90", "0.20", 0, 4 * time.Hour, openID, ""},
+				{"expired observation without reset", "0.90", "0.20", 0, 6 * time.Hour, reservedID, reservedID},
+				{"weekly reserve still allows the pinned route", "0.20", "0.70", time.Hour, 0, openID, reservedID},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					now := time.Now()
 					reserved := reservedAuth(reservedID, now.Add(time.Hour), tc.fiveHourUsage)
 					reserved.Provider, reserved.Prefix = "claude", "melisa"
 					reserved.Metadata["quota_reserve_5h_percent"] = 70
-					reserved.Quota.Signals["Anthropic-Ratelimit-Unified-5h-Reset"] = strconv.FormatInt(now.Add(tc.fiveHourReset).Unix(), 10)
+					reserved.Quota.ObservedAt = now.Add(-tc.observationAge)
+					if tc.fiveHourReset != 0 {
+						reserved.Quota.Signals["Anthropic-Ratelimit-Unified-5h-Reset"] = strconv.FormatInt(now.Add(tc.fiveHourReset).Unix(), 10)
+					}
 					reserved.Quota.Signals["Anthropic-Ratelimit-Unified-7d-Utilization"] = tc.weeklyUsage
 					open := resetFirstAuth(openID, now.Add(48*time.Hour))
 					open.Provider, open.Prefix = "claude", "anil"

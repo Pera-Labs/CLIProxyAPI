@@ -136,8 +136,13 @@ func quotaReserveReached(ctx context.Context, auth *Auth, now time.Time) bool {
 			case strings.EqualFold(name, window.utilizationKey):
 				utilization = value
 			case window.resetKey != "" && strings.EqualFold(name, window.resetKey):
-				reset, _ = strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+				if seconds, errParse := strconv.ParseInt(strings.TrimSpace(value), 10, 64); errParse == nil {
+					reset = seconds
+				}
 			}
+		}
+		if window.resetKey != "" && reset <= 0 && !auth.Quota.ObservedAt.IsZero() {
+			reset = auth.Quota.ObservedAt.Add(5 * time.Hour).Unix()
 		}
 		if reset > 0 && reset <= now.Unix() {
 			continue
